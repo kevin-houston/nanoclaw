@@ -32,7 +32,7 @@ This is a **Tier 3** migration. The fork has 8 applied skills and 9 user customi
    - `04-ollama-admin-tools.md` — gates four management tools behind `OLLAMA_ADMIN_TOOLS`.
 
 4. **Apply independent customizations** (not tied to any skill):
-   - `05-container-env-passthrough.md` — `CONTAINER_ENV_PASSTHROUGH` env forwarding into containers.
+   - ~~`05-container-env-passthrough.md`~~ — RETIRED 2026-10-12, do not apply. Third-party API keys are injected by OneCLI instead.
    - `06-container-build.md` — Dockerfile (Python 3.13, ffmpeg, mount fallback) + `build.sh` runtime default.
    - `07-mount-security.md` — string-form `allowedRoots` normalization.
    - `08-gitignore-and-workflows.md` — `.gitignore` `.env*` pattern + delete two GitHub Actions workflows.
@@ -97,7 +97,7 @@ See `01-skill-interactions.md`. Key interaction:
 2. [`02-oauth-direct-passing.md`](02-oauth-direct-passing.md) — Replace credential proxy server with direct token injection
 3. [`03-qmd-conditional-mcp.md`](03-qmd-conditional-mcp.md) — Conditional QMD MCP server registration in agent-runner
 4. [`04-ollama-admin-tools.md`](04-ollama-admin-tools.md) — Gated ollama model management tools
-5. [`05-container-env-passthrough.md`](05-container-env-passthrough.md) — `CONTAINER_ENV_PASSTHROUGH` env forwarding
+5. ~~[`05-container-env-passthrough.md`](05-container-env-passthrough.md)~~ — RETIRED 2026-10-12 (keys now injected by OneCLI)
 6. [`06-container-build.md`](06-container-build.md) — Dockerfile (Python 3.13, ffmpeg, mount fallback) + build.sh
 7. [`07-mount-security.md`](07-mount-security.md) — `allowedRoots` string-form normalization
 8. [`08-gitignore-and-workflows.md`](08-gitignore-and-workflows.md) — `.gitignore` `.env*`, delete two workflows

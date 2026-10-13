@@ -11,7 +11,6 @@ const envConfig = readEnvFile([
   'ASSISTANT_HAS_OWN_NUMBER',
   'OLLAMA_ADMIN_TOOLS',
   'TZ',
-  'CONTAINER_ENV_PASSTHROUGH',
   'DEFAULT_AGENT_PROVIDER',
   'NANOCLAW_DEFAULT_MODEL',
   'NANOCLAW_FAST_MODE',
@@ -130,11 +129,3 @@ function resolveConfigTimezone(): string {
   return 'UTC';
 }
 export const TIMEZONE = resolveConfigTimezone();
-
-// Comma-separated list of env var names to forward from .env into containers.
-// Example: CONTAINER_ENV_PASSTHROUGH=OPENAI_API_KEY,FMP_API_KEY
-const passthroughRaw = process.env.CONTAINER_ENV_PASSTHROUGH || envConfig.CONTAINER_ENV_PASSTHROUGH || '';
-export const CONTAINER_ENV_PASSTHROUGH: string[] = passthroughRaw
-  .split(',')
-  .map((s) => s.trim())
-  .filter(Boolean);

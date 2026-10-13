@@ -15,7 +15,6 @@ import { promisify } from 'util';
 
 import {
   CONTAINER_CPU_LIMIT,
-  CONTAINER_ENV_PASSTHROUGH,
   CONTAINER_IMAGE,
   CONTAINER_IMAGE_BASE,
   CONTAINER_MEMORY_LIMIT,
@@ -62,7 +61,6 @@ import { initGroupFilesystem } from './group-init.js';
 import { getAgentMailbox } from './mailbox/index.js';
 import { stopTypingRefresh } from './modules/typing/index.js';
 import { log } from './log.js';
-import { readEnvFile } from './env.js';
 import { validateAdditionalMounts } from './modules/mount-security/index.js';
 // Provider contracts use a separate barrel so update-skills identity detection
 // remains tied to src/providers/index.ts.
@@ -1354,19 +1352,6 @@ export function composeSessionSpec(input: ComposeSessionSpecInput): SessionSpec 
     // custom endpoints. That provider only registers when ANTHROPIC_BASE_URL
     // is set, so a stock install pointed at api.anthropic.com needs it here.
     contributedEnv.ANTHROPIC_AUTH_TOKEN ??= 'placeholder';
-  }
-
-  // CONTAINER_ENV_PASSTHROUGH forwards listed .env vars to every container, for
-  // config the OneCLI vault does not manage. These are operator-chosen names
-  // (typically `*_API_KEY`), so they ride the contributed lane, which is exempt
-  // from the credential-NAME check. Credential VALUES are still refused there —
-  // an issuer-prefixed secret (e.g. `sk-…`) belongs in the vault, not here.
-  if (CONTAINER_ENV_PASSTHROUGH.length > 0) {
-    const passthroughValues = readEnvFile(CONTAINER_ENV_PASSTHROUGH);
-    for (const key of CONTAINER_ENV_PASSTHROUGH) {
-      const value = passthroughValues[key];
-      if (value) contributedEnv[key] = value;
-    }
   }
 
   const hostUid = process.getuid?.();

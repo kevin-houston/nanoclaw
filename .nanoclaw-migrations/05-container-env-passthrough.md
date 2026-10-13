@@ -1,5 +1,7 @@
 # 05 — `CONTAINER_ENV_PASSTHROUGH` env forwarding
 
+> **RETIRED 2026-10-12 — do not apply.** Forwarding raw API keys into containers as `-e` flags exposed them in `ps`/`systemctl status` and to the agent. Third-party keys (FRED, NewsAPI, Polygon, FMP, Massive) now live in the OneCLI vault with query-param injection; agent scripts send the literal value `placeholder`. Kept for history only.
+
 **Apply when:** Skills have been merged and customizations 02–04 are done. This is independent of any skill.
 
 **Why:** The user maintains arbitrary third-party API keys in `.env` (e.g. `OPENAI_API_KEY`, `FMP_API_KEY`, `QMD_MCP_URL`). They wanted a single config switch to forward a chosen subset of those keys into containers as `-e` flags, without per-key code changes.
