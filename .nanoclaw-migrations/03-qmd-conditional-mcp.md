@@ -76,7 +76,7 @@ The `as const` on `type: 'http'` is required for TypeScript to narrow the union 
 cd container/agent-runner && npx tsc --noEmit
 ```
 
-If `QMD_MCP_URL` is set in the host environment, it must be passed into the container as `-e QMD_MCP_URL=...` for this to take effect at runtime. The user does this via `CONTAINER_ENV_PASSTHROUGH` (see `05-container-env-passthrough.md`):
+If `QMD_MCP_URL` is set in the host environment, it must be passed into the container as `-e QMD_MCP_URL=...` for this to take effect at runtime. The user does this via `CONTAINER_ENV_PASSTHROUGH` (05 is retired; a non-secret URL like this would now need its own env wiring, not the passthrough):
 
 ```
 # In .env on the host:

@@ -1,5 +1,7 @@
 # 05 — `CONTAINER_ENV_PASSTHROUGH` env forwarding
 
+> **RETIRED 2026-10-12 — do not apply.** Forwarding real API key values into containers is refused by the session spec and exposed keys in `ps`. Replaced by `CONTAINER_ENV_PLACEHOLDERS` in `src/providers/claude.ts` (commit d46ecc0b), which sends the literal `placeholder`; the OneCLI vault injects the real key. Kept for history only.
+
 **Apply when:** Skills have been merged and customizations 02–04 are done. This is independent of any skill.
 
 **Why:** The user maintains arbitrary third-party API keys in `.env` (e.g. `OPENAI_API_KEY`, `FMP_API_KEY`, `QMD_MCP_URL`). They wanted a single config switch to forward a chosen subset of those keys into containers as `-e` flags, without per-key code changes.
