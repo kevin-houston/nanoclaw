@@ -87,6 +87,37 @@ When that skill asks via AskUserQuestion:
 
 Same failure handling as Step 2: record and continue.
 
+# Step 3.5: Stamp the upgrade marker if HEAD moved
+
+The startup tripwire (`src/upgrade-state.ts`) compares `data/upgrade-state.json`
+to the HEAD commit and tree. `/update-nanoclaw` stamps on success, but a commit
+made afterwards — typically `/update-skills` committing a skill refresh — moves
+HEAD past the stamp and the host refuses to start on its next restart, then
+crash-loops in 15-minute circuit-breaker backoffs until someone intervenes.
+This step closes that gap. Run it even if Step 2 or Step 3 was skipped.
+
+- `RECORDED=$(pnpm exec tsx scripts/upgrade-state.ts get)`
+- `HEAD_FULL=$(git rev-parse HEAD)`
+
+Stamp only when **all** of these hold:
+- `RECORDED` is `none` or its `commit` field differs from `HEAD_FULL`.
+- `git status --porcelain` is empty (nothing unvalidated sitting in the tree).
+- Neither updater recorded a failure this run. A build or test failure means the
+  checkout is unverified — do not stamp; surface it as ACTION NEEDED instead.
+- Every commit in `git log --oneline $START_HASH..HEAD` came from this run's
+  updaters (upstream merge or skill refresh). If HEAD moved for any other
+  reason, leave it alone and report it.
+
+When stamping:
+
+```bash
+pnpm run build
+pnpm exec tsx scripts/upgrade-state.ts set "" auto-update
+```
+
+Record `Stamped upgrade marker at <short HEAD>` (or why it was skipped) for the
+summary.
+
 # Step 4: Pop the stash
 
 This step **must run** even if Step 2 or Step 3 errored out — that is the whole point of recording failures and continuing instead of bailing. The most common cause of a broken `auto-update` skill is the wrapper dying before this step.
@@ -114,6 +145,7 @@ Always print, even if earlier steps failed:
 - Stash: `$STASH_MSG` (created? popped cleanly? popped with conflicts? still in `git stash list`?)
 - update-nanoclaw: succeeded / aborted-on-conflict / failed (with one-line reason)
 - update-skills: succeeded / skipped / failed (with one-line reason)
+- Upgrade marker: stamped at `<hash>` / already current / skipped (with reason)
 - Breaking changes detected (if any): full list from update-nanoclaw Step 6
 - Channels/providers installed (if update-nanoclaw mentioned any): full list, with the suggestion to re-run their `/add-<name>` skills manually
 - Final `git stash list` output (full)

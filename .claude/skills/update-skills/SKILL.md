@@ -79,7 +79,21 @@ fi
 
 Any validation or image failure is blocking. Do not restart or report success.
 
-## 4. Report
+## 4. Stamp the marker if you committed
+
+If this was a standalone refresh and you committed the refreshed files, the HEAD
+commit no longer matches `data/upgrade-state.json` and the host will trip the
+upgrade tripwire on its next start. After validation passes and before any
+restart:
+
+```bash
+pnpm exec tsx scripts/upgrade-state.ts set "" update-skills
+```
+
+Skip this when called inside `/update-nanoclaw` or `/auto-update` — those
+transactions stamp once at the end. Never stamp over a failed build or test.
+
+## 5. Report
 
 Show the selected skills, the registry remote used for each branch, changed
 files, validation results, and any blocking error. If this was a standalone
