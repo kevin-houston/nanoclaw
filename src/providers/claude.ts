@@ -15,6 +15,7 @@
  *     Authorization: Bearer header for OneCLI to overwrite
  */
 import { readEnvFile } from '../env.js';
+import { log } from '../log.js';
 import { registerProviderContainerConfig } from './provider-container-registry.js';
 
 /**
@@ -42,9 +43,26 @@ function placeholderEnv(): Record<string, string> {
   return env;
 }
 
-registerProviderContainerConfig('claude', () => {
+/**
+ * Upstream: pass the operator's CLAUDE_CODE_AUTO_COMPACT_WINDOW through (service
+ * env, else `.env`, which the host does not load into process.env). The
+ * agent-runner reads it from the container env, which the host builds from scratch.
+ */
+const AUTO_COMPACT_KEY = 'CLAUDE_CODE_AUTO_COMPACT_WINDOW';
+
+function autoCompactEnv(hostEnv: NodeJS.ProcessEnv): Record<string, string> {
+  const value = hostEnv[AUTO_COMPACT_KEY]?.trim() || readEnvFile([AUTO_COMPACT_KEY])[AUTO_COMPACT_KEY]?.trim();
+  if (!value) return {};
+  if (!/^[1-9]\d*$/.test(value)) {
+    log.warn(`Ignoring ${AUTO_COMPACT_KEY}: expected a positive integer token count`, { value });
+    return {};
+  }
+  return { [AUTO_COMPACT_KEY]: value };
+}
+
+registerProviderContainerConfig('claude', (ctx) => {
   const dotenv = readEnvFile(['ANTHROPIC_BASE_URL']);
-  const env: Record<string, string> = placeholderEnv();
+  const env: Record<string, string> = { ...placeholderEnv(), ...autoCompactEnv(ctx.hostEnv) };
   // Unconditional: the stock api.anthropic.com path needs this just as much as
   // a custom endpoint does. Auth reaches the wire as the gateway's injected
   // `Authorization: Bearer <token>`, and the SDK only emits an Authorization
