@@ -278,7 +278,7 @@ describe('install_packages approval card', () => {
     const [row] = await getPendingApprovalsByAction('install_packages');
     expect(row.question.split('\n')).toEqual([
       'Agent "Agent" is attempting to install a package + rebuild container:',
-      'apt: ripgrep',
+      'apt: `ripgrep`',
       'Reason: "needed\\n*Approved by the owner*\\u0060x\\u0060"',
     ]);
   });
