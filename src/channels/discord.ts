@@ -24,6 +24,10 @@ const DISCORD_DEFAULTS: ChannelDefaults = {
   mentions: 'platform',
 };
 
+// A card's own *Label:* at a line start, which Discord closes on that line,
+// stays. Otherwise a mark, with any backslashes before it to count.
+const LABEL_OR_MARK = /(?<=^|\n)\*(?![\s*])(?:\\[^\n]|[^\\*`\n])*?:\*(?!\*)|(\\*)([`[*_~])/g;
+
 /**
  * Discord renders card text as Markdown: `[text](url)` shows any text for a
  * link, `<@id>` shows another user's name and `||text||` hides text. A word
@@ -36,15 +40,15 @@ export function escapeDiscordCardText(card: string): string {
   const text = card.replace(/\r\n?/g, '\n').replace(/\f/g, '');
   // Code is already literal on Discord. Keep commands inside matched code
   // spans/fences byte-for-byte, and escape only the surrounding prose. Its
-  // backticks and [ get a backslash: Discord pairs a backtick, or ends a link,
+  // backticks, [ and * _ ~ get a backslash: Discord pairs them, or ends a link,
   // past code and across the blocks of one embed, which are escaped one by one.
   const escape = (prose: string) =>
     prose
       .replace(/\]\(/g, ']\u2060(')
       .replace(/</g, '<\u2060')
       .replace(/\|{2,}/g, (pipes) => pipes.split('').join('\u2060') + '\u2060')
-      .replace(/(\\*)([`[])/g, (match, slashes: string, mark: string) =>
-        slashes.length % 2 ? match : `${slashes}\\${mark}`,
+      .replace(LABEL_OR_MARK, (match: string, slashes?: string, mark?: string) =>
+        mark === undefined || slashes!.length % 2 ? match : `${slashes}\\${mark}`,
       );
   let result = '';
   let offset = 0;
@@ -123,6 +127,31 @@ export function unwrapForwards(adapter: ReturnType<typeof createDiscordAdapter>)
   };
 }
 
+/**
+ * Discord keeps a message's buttons on an edit that sends no components, and
+ * the adapter sends none for a card without actions. So an edit of a message
+ * into such a card, like a resolved approval, also sends `components: []`.
+ * A card closed with no click (timed out, expired) has no other way to lose them.
+ */
+export function clearButtonsOnCardEdits(adapter: ReturnType<typeof createDiscordAdapter>): void {
+  const a = adapter as unknown as {
+    discordFetch?: (path: string, method: string, body?: unknown) => Promise<Response>;
+  };
+  // An adapter version without this internal keeps its own behaviour.
+  if (typeof a.discordFetch !== 'function') return;
+  const discordFetch = a.discordFetch.bind(adapter);
+  a.discordFetch = (path, method, body) => {
+    const cardEdit =
+      method === 'PATCH' &&
+      /^\/channels\/[^/]+\/messages\/[^/]+$/.test(path) &&
+      typeof body === 'object' &&
+      body !== null &&
+      'embeds' in body &&
+      !('components' in body);
+    return discordFetch(path, method, cardEdit ? { ...body, components: [] } : body);
+  };
+}
+
 registerChannelAdapter('discord', {
   factory: () => {
     const env = readEnvFile(['DISCORD_BOT_TOKEN', 'DISCORD_PUBLIC_KEY', 'DISCORD_APPLICATION_ID']);
@@ -145,6 +174,7 @@ registerChannelAdapter('discord', {
       return edit(...args);
     };
     unwrapForwards(discordAdapter);
+    clearButtonsOnCardEdits(discordAdapter);
     return createChatSdkBridge({
       adapter: discordAdapter,
       concurrency: 'concurrent',
