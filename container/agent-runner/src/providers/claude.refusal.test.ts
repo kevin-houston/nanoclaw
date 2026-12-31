@@ -442,7 +442,7 @@ it('leaves another session untouched', async () => {
   await drain(provider, SESSION);
   await drain(provider, 'other-session');
 
-  expect(calls[1]).toEqual({ resume: 'other-session', resumeSessionAt: undefined, model: undefined });
+  expect(calls[1]).toEqual({ resume: 'other-session', resumeSessionAt: undefined, model: 'sonnet' });
 });
 
 it('puts the session back on the configured model when the fallback answered', async () => {
