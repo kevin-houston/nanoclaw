@@ -22,12 +22,17 @@ vi.mock('../log.js', () => ({
 import { closeDb, initTestDb, runMigrations } from '../db/index.js';
 import { AnchoredDir } from '../anchored-dir.js';
 import { createAgentGroup } from '../db/agent-groups.js';
-import { ensureContainerConfig, getContainerConfig, updateContainerConfigJson } from '../db/container-configs.js';
+import {
+  ensureContainerConfig,
+  getContainerConfig,
+  updateContainerConfigJson,
+  updateContainerConfigScalars,
+} from '../db/container-configs.js';
 import { configFromDb, type McpServerConfig } from '../container-config.js';
 import { findTaskSessions } from '../db/sessions.js';
 import { PERSONA_PREPEND_FILE } from '../group-persona.js';
 import { createScheduledTask, prepareScheduledTask } from '../modules/scheduling/create.js';
-import { resumeTask } from '../mailbox/sqlite/tasks.js';
+import { resumeTask, updateTask } from '../mailbox/sqlite/tasks.js';
 import { inboundDbPath } from '../mailbox/sqlite/paths.js';
 import type { AgentGroup } from '../types.js';
 import { NANOCLAW_EXTENSION_NS } from './extension.js';
@@ -98,6 +103,14 @@ function writeSkill(root: string, name: string, description: string): void {
   const dir = path.join(root, 'skills', name);
   fs.mkdirSync(dir, { recursive: true });
   fs.writeFileSync(path.join(dir, 'SKILL.md'), `---\nname: ${name}\ndescription: ${description}\n---\n`);
+}
+
+/** Make the template a 1.1.0 plugin with these hooks. */
+function writeHooks(hooks: Record<string, Array<{ command: string }>>): void {
+  const schema = (file: string) => `https://agent-plugins.org/schemas/1.1.0/${file}.schema.json`;
+  fs.rmSync(path.join(TPL, 'mcp.json'), { force: true }); // written for 1.0.0
+  fs.writeFileSync(path.join(TPL, 'plugin.json'), JSON.stringify({ $schema: schema('plugin'), name: 'sdr' }));
+  fs.writeFileSync(path.join(TPL, 'hooks.json'), JSON.stringify({ $schema: schema('hooks'), hooks }));
 }
 
 function writeTask(name: string, schedule: string, prompt: string): void {
@@ -258,6 +271,20 @@ describe('restampAgentFromTemplate', () => {
       expect(fs.existsSync(stateDir)).toBe(true);
     },
   );
+
+  it('names the hooks an update adds and removes', async () => {
+    writeHooks({ Stop: [{ command: './hooks/check' }, { command: './hooks/old' }] });
+    const g = await stamp();
+    writeHooks({ Stop: [{ command: './hooks/check' }], PreToolUse: [{ command: './hooks/guard' }] });
+
+    const { changes } = await restampAgentFromTemplate('sales/sdr', g.id, { apply: false });
+
+    expect(changes.filter((c) => c.surface === 'hook')).toEqual([
+      { surface: 'hook', name: 'PreToolUse: ./hooks/guard', action: 'create' },
+      { surface: 'hook', name: 'Stop: ./hooks/check', action: 'update' }, // its script may have changed
+      { surface: 'hook', name: 'Stop: ./hooks/old', action: 'remove' },
+    ]);
+  });
 
   it('dry run reports every change but mutates nothing', async () => {
     const g = await stamp();
@@ -580,6 +607,28 @@ describe('restampAgentFromTemplate', () => {
 
     expect(change(result.changes, 'task', 'weekday-briefing').action).toBe('remove');
     expect(await allTaskSeries(g.id)).toEqual([]);
+  });
+
+  it('computes a changed template schedule in the pinned task timezone', async () => {
+    const g = await stamp();
+    await updateContainerConfigScalars(g.id, { timezone: 'UTC' });
+    const [session] = await findTaskSessions(g.id);
+    const [{ series_id }] = await liveTasks(g.id);
+    withInboundDb(g.id, session.id, (db) => updateTask(db, series_id, { scheduleTimezone: 'Asia/Tokyo' }));
+    writeTemplateV2();
+    await restampAgentFromTemplate('sales/sdr', g.id, { apply: true });
+    const row = withInboundDb(g.id, session.id, (db) =>
+      db
+        .prepare(
+          "SELECT process_after, recurrence, json_extract(content, '$.scheduleTimezone') AS zone FROM messages_in WHERE series_id = ?",
+        )
+        .get(series_id),
+    );
+    expect(row).toMatchObject({
+      recurrence: '0 8 * * 1-5',
+      process_after: expect.stringContaining('T23:00:00'),
+      zone: 'Asia/Tokyo',
+    });
   });
 
   it('updates the stamped series, not a newer user task with the same name', async () => {

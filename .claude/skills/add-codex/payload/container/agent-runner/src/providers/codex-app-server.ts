@@ -3,6 +3,7 @@ import path from 'path';
 import { spawn, type ChildProcess } from 'child_process';
 import { createInterface, type Interface as ReadlineInterface } from 'readline';
 
+import { TOOL_HOOKS_TIMEOUT_SECONDS } from '../plugin-hooks/tool-hooks.js';
 import type { McpServerConfig } from './types.js';
 
 // Cap Codex's project-doc loading (AGENTS.md). The host-side composer
@@ -18,6 +19,20 @@ function log(msg: string): void {
 const INIT_TIMEOUT_MS = 30_000;
 
 export const CODEX_APP_SERVER_ARGS = ['--dangerously-bypass-hook-trust', 'app-server', '--listen', 'stdio://'] as const;
+
+/**
+ * Launch arguments that run codex-plugin-hook.ts for these tool events. At
+ * launch and not in hooks.json, because the agent can write that file. Hooks
+ * are switched on along with them: a `.codex/config.toml` in the agent's
+ * folder can turn them off, and an argument wins over it.
+ */
+export function codexPluginHookArgs(events: readonly string[]): string[] {
+  if (events.length === 0) return [];
+  // 0 lifts Codex's own limit on added context; the runner has one already.
+  const hook = `{ type = "command", command = "bun /app/src/providers/codex-plugin-hook.ts", timeout = ${TOOL_HOOKS_TIMEOUT_SECONDS}, additionalContextLimit = 0 }`;
+  const settings = ['features.hooks=true', ...events.map((event) => `hooks.${event}=[{ hooks = [${hook}] }]`)];
+  return settings.flatMap((setting) => ['-c', setting]);
+}
 
 export interface CodexMemorySessionHook {
   readonly command: string;
@@ -132,10 +147,10 @@ export interface TurnParams {
   cwd?: string;
 }
 
-export function spawnCodexAppServer(): AppServer {
+export function spawnCodexAppServer(extraArgs: readonly string[] = []): AppServer {
   // NanoClaw generates the hook config and has no interactive user available
   // to approve hook trust inside the container.
-  const args = [...CODEX_APP_SERVER_ARGS];
+  const args = [...CODEX_APP_SERVER_ARGS, ...extraArgs];
   log(`Spawning: codex ${args.join(' ')}`);
 
   const proc = spawn('codex', args, {
@@ -324,6 +339,51 @@ export async function startOrResumeCodexThread(
   return newThreadId;
 }
 
+/**
+ * Finds an MCP tool's own name. Codex writes "_" for every character its names
+ * can't hold, so `get-thing` and `get_thing` both become `get_thing`; its tool
+ * list has the real ones. Undefined when no tool fits, or more than one does.
+ */
+export function codexMcpToolNames(
+  server: AppServer,
+  threadId: string,
+  mcpServers: string[],
+): (tool: string) => Promise<string | undefined> {
+  const asCodexName = (name: string): string => name.replace(/[^A-Za-z0-9_]/g, '_');
+  // Asked per server, because Codex answers for all of them only when the
+  // slowest has, and once, because it goes over the network for a remote one.
+  const lists = new Map<string, Promise<string[]>>();
+  const toolsOf = (serverName: string): Promise<string[]> => {
+    const list =
+      lists.get(serverName) ??
+      sendCodexRequest(
+        server,
+        'mcpServerStatus/list',
+        { threadId, serverName, detail: 'toolsAndAuthOnly' },
+        5_000,
+      ).then(
+        ({ result }) =>
+          ((result as { data?: { tools: Record<string, { name: string }> }[] } | undefined)?.data ?? []).flatMap(
+            ({ tools }) => Object.values(tools).map(({ name }) => name),
+          ),
+        () => [],
+      );
+    lists.set(serverName, list);
+    return list;
+  };
+  return async (tool) => {
+    const fits = await Promise.all(
+      mcpServers.map(async (serverName) => {
+        const prefix = asCodexName(`mcp__${serverName}__`);
+        if (!tool.startsWith(prefix)) return [];
+        return (await toolsOf(serverName)).filter((name) => prefix + asCodexName(name) === tool);
+      }),
+    );
+    const [name, ...others] = fits.flat();
+    return others.length === 0 ? name : undefined;
+  };
+}
+
 export async function startCodexTurn(server: AppServer, params: TurnParams): Promise<string> {
   const resp = await sendCodexRequest(server, 'turn/start', {
     threadId: params.threadId,
@@ -339,6 +399,9 @@ export async function startCodexTurn(server: AppServer, params: TurnParams): Pro
   return turnId;
 }
 
+/** The server answered a steer with an error: the input did not reach the turn. */
+export class CodexSteerRejectedError extends Error {}
+
 export async function steerCodexTurn(
   server: AppServer,
   threadId: string,
@@ -350,7 +413,7 @@ export async function steerCodexTurn(
     expectedTurnId: turnId,
     input: [{ type: 'text', text: inputText, text_elements: [] }],
   });
-  if (resp.error) throw new Error(`turn/steer failed: ${resp.error.message}`);
+  if (resp.error) throw new CodexSteerRejectedError(`turn/steer failed: ${resp.error.message}`);
 }
 
 export async function interruptCodexTurn(server: AppServer, threadId: string, turnId: string): Promise<void> {
@@ -460,7 +523,7 @@ export function codexInferenceSection(input: {
   speed?: string;
 }): CodexConfigPlan['inference'] {
   return {
-    model: input.model,
+    model: input.model || undefined,
     effort: normalizeCodexEffort(input.effort),
     fastMode: input.speed === 'fast' || undefined,
   };
@@ -577,7 +640,9 @@ export function reconcileCodexHooksJson(
     .filter((entry) => entry !== undefined);
   nextSessionStart.push({
     matcher: memorySessionHook.sources.join('|'),
-    hooks: [{ type: 'command', command: memorySessionHook.command, timeout: 10 }],
+    // Codex shortens hook output over 2,500 tokens by default. 0 lifts that: the
+    // memory renderer already keeps to the contract's memoryBudgetChars.
+    hooks: [{ type: 'command', command: memorySessionHook.command, timeout: 10, additionalContextLimit: 0 }],
   });
   hooks.SessionStart = nextSessionStart;
   return JSON.stringify(hooksConfig, null, 2) + '\n';
@@ -608,8 +673,11 @@ function arrayProperty(parent: Record<string, unknown>, key: string): unknown[] 
 function removeNanoClawMemoryHooks(value: unknown, commands: ReadonlySet<string>): unknown {
   if (!isRecord(value) || !Array.isArray(value.hooks)) return value;
   const remaining = value.hooks.filter((hook) => {
-    if (!isRecord(hook)) return true;
-    return typeof hook.command !== 'string' || !commands.has(hook.command);
+    if (!isRecord(hook) || typeof hook.command !== 'string') return true;
+    // Arguments may follow the command, and an entry written with an older
+    // memory budget is still ours to replace.
+    const command = hook.command;
+    return ![...commands].some((ours) => command === ours || command.startsWith(`${ours} `));
   });
   return remaining.length > 0 ? { ...value, hooks: remaining } : undefined;
 }
