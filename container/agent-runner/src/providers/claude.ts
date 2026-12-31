@@ -408,7 +408,7 @@ export class ClaudeProvider implements AgentProvider {
     });
 
     let aborted = false;
-    const configuredModel = this.inference.model;
+    const configuredModel = model;
     // Keep the first refusal of a session: a later one (a follow-up the
     // poisoned session took in) sits after it, and rewinding there would
     // keep the first refused exchange.
