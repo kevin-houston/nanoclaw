@@ -33,7 +33,7 @@ import {
   restampAgentFromTemplate,
   type RestampResult,
 } from '../../templates/restamp.js';
-import { isValidTimezone } from '../../timezone.js';
+import { isIanaTimezone } from '../../timezone.js';
 import type { AgentGroup, ContainerConfigRow } from '../../types.js';
 import { registerResource } from '../crud.js';
 import { localizeIsoTimestamps } from '../format.js';
@@ -49,7 +49,7 @@ function parseTimezoneFlag(value: unknown): string | null | undefined {
   if (value === undefined) return undefined;
   const tz = String(value);
   if (tz === '') return null;
-  if (!isValidTimezone(tz)) {
+  if (!isIanaTimezone(tz)) {
     throw new Error(
       `invalid --timezone: "${tz}" is not an IANA timezone id (e.g. "Europe/Lisbon"); pass "" to follow the install default`,
     );
@@ -195,11 +195,15 @@ registerResource({
                 : { ...result, note: `${result.note} Pass --new to stamp a separate agent instead.` };
             }
           }
-          const { group, report } = await createAgentFromTemplate(ref, {
+          const { group, report, hooks } = await createAgentFromTemplate(ref, {
             name: args.name ? String(args.name) : undefined,
             timezone,
           });
-          return report.length > 0 ? { ...group, templateReport: report } : group;
+          return {
+            ...group,
+            ...(report.length > 0 && { templateReport: report }),
+            ...(hooks.length > 0 && { templateHooks: hooks }),
+          };
         }
         const folder = args.folder as string;
         if (!folder) throw new Error('--folder is required');

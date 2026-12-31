@@ -23,21 +23,22 @@ The mechanical steps under **Install** carry `nc:` directive fences: an agent re
 
 ### Pre-flight
 
-Requires `src/project-doc-compose.ts` and core's shared exchange archive
-(`container/agent-runner/src/provider-contracts/exchange-archive.ts`) on trunk.
-If either is missing, stop and tell the operator to run `/update-nanoclaw` first.
+Requires `src/project-doc-compose.ts`, core's shared exchange archive
+(`container/agent-runner/src/provider-contracts/exchange-archive.ts`) and its
+plugin tool hooks (`container/agent-runner/src/plugin-hooks/tool-hooks.ts`) on trunk.
+If any is missing, stop and tell the operator to run `/update-nanoclaw` first.
 
 Check whether the payload is already wired (a prior apply, or a trunk that still carries it). All of these present means installed — skip to **Authenticate**:
 
 - `src/providers/codex.ts` and `src/providers/codex-agents-md.ts`
-- `container/agent-runner/src/providers/codex.ts` and `codex-app-server.ts`
+- `container/agent-runner/src/providers/codex.ts`, `codex-app-server.ts` and `codex-plugin-hook.ts`
 - `setup/providers/codex.ts` and both `provider-contracts/codex.ts` declarations (host and container)
 - `import './codex.js';` in the three provider barrels and both contract barrels
 - an `@openai/codex` entry in `container/cli-tools.json`
 
 ### 1. Copy the payload
 
-Copy the Codex payload from this skill's `payload/` into all three trees (additive — overwrite each file). The host files are the provider contribution + the AGENTS.md spec (composition itself lives in trunk's `src/project-doc-compose.ts`) + their guards; the container files are the provider runtime (turn loop, JSON-RPC wrapper, native memory SessionStart hook) + their guards, and the runtime contract archives each exchange through core's shared archive; the setup files are the picker entry + vault auth walk-through + their guards; `container/AGENTS.md` is the runtime-contract base the composed AGENTS.md embeds.
+Copy the Codex payload from this skill's `payload/` into all three trees (additive — overwrite each file). The host files are the provider contribution + the AGENTS.md spec (composition itself lives in trunk's `src/project-doc-compose.ts`) + their guards; the container files are the provider runtime (turn loop, JSON-RPC wrapper, native memory SessionStart hook, the command that runs plugin tool hooks) + their guards, and the runtime contract archives each exchange through core's shared archive; the setup files are the picker entry + vault auth walk-through + their guards; `container/AGENTS.md` is the runtime-contract base the composed AGENTS.md embeds.
 
 The host contract (`src/provider-contracts/codex.ts`) and the setup entry carry the authentication hook for the selected gateway: the same login choices, with custody delegated to the gateway. The setup screens and step sequence do not change.
 
@@ -49,6 +50,8 @@ payload/src/providers/codex-host-contribution.test.ts -> src/providers/codex-hos
 payload/src/providers/codex-agents-md.test.ts -> src/providers/codex-agents-md.test.ts
 payload/container/agent-runner/src/providers/codex.ts -> container/agent-runner/src/providers/codex.ts
 payload/container/agent-runner/src/providers/codex-app-server.ts -> container/agent-runner/src/providers/codex-app-server.ts
+payload/container/agent-runner/src/providers/codex-plugin-hook.ts -> container/agent-runner/src/providers/codex-plugin-hook.ts
+payload/container/agent-runner/src/providers/codex-plugin-hook.test.ts -> container/agent-runner/src/providers/codex-plugin-hook.test.ts
 payload/container/agent-runner/src/providers/codex-registration.test.ts -> container/agent-runner/src/providers/codex-registration.test.ts
 payload/container/agent-runner/src/providers/codex.factory.test.ts -> container/agent-runner/src/providers/codex.factory.test.ts
 payload/container/agent-runner/src/providers/codex.turns.test.ts -> container/agent-runner/src/providers/codex.turns.test.ts
@@ -101,10 +104,10 @@ import './codex.js';
 The agent's global Node CLIs install from `container/cli-tools.json` (a json-merge seam), not hand-edited Dockerfile layers. Add Codex by appending one entry — idempotent on `name`, so a re-run is a no-op. `@openai/codex` has no native postinstall, so no `onlyBuilt`. The Dockerfile already installs every manifest entry via pinned `pnpm install -g`; no Dockerfile edit is needed.
 
 ```nc:json-merge into:container/cli-tools.json key:name
-{ "name": "@openai/codex", "version": "0.169.0" }
+{ "name": "@openai/codex", "version": "0.179.0" }
 ```
 
-The version (`0.169.0`) is the canonical pin — this SKILL.md is the source of truth.
+The version (`0.179.0`) is the canonical pin — this SKILL.md is the source of truth.
 Codex 0.156.0 and later look up the login's workspace id before any model request, so a ChatGPT login needs the credential gateway skill from the same NanoClaw release, which puts that id in the agent's stand-in login. `/update-nanoclaw` refreshes both together; do not refresh this skill alone on an older gateway.
 
 ### 4. Build
@@ -143,6 +146,8 @@ Then, per group:
 ncl groups config update --id <group-id> --provider codex
 ncl groups restart --id <group-id>
 ```
+
+A Codex group with no model set runs the model Codex picks. To choose one, add `--model <model>` (for example `--model gpt-6.3-astra`), or set `NANOCLAW_DEFAULT_MODEL` in `.env` for every group without one.
 
 Switching is an operator action — run it from the host. Every provider uses the
 same `memory/` tree, so memory carries across automatically. Run

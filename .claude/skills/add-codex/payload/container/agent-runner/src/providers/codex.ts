@@ -1,6 +1,8 @@
 // This module never imports the runtime contract (provider-contracts/codex.ts):
-// registration is two-step, so it compiles and runs on a core that predates the
-// contract seam. The contract attaches itself through registerProviderContract.
+// registration is two-step, and the contract attaches itself through
+// registerProviderContract.
+import type { PluginHooks } from '../plugin-hooks/index.js';
+import { serveToolHooks, TOOL_HOOKS_SOCKET } from '../plugin-hooks/tool-hooks.js';
 import { registerProvider } from './provider-registry.js';
 import type {
   AgentProvider,
@@ -13,11 +15,14 @@ import type {
 import {
   type AppServer,
   type CodexConfigPlan,
+  CodexSteerRejectedError,
   type CodexMemorySessionHook,
   type JsonRpcNotification,
   STALE_THREAD_RE,
   attachCodexAutoApproval,
   codexInferenceSection,
+  codexMcpToolNames,
+  codexPluginHookArgs,
   codexRuntimeOwnership,
   codexTone,
   initializeCodexAppServer,
@@ -29,8 +34,23 @@ import {
   steerCodexTurn,
   writeCodexConfigToml,
 } from './codex-app-server.js';
+import { withMcpProfile } from './codex-plugin-hook.js';
 
 const TURN_TIMEOUT_MS = 10 * 60 * 1000;
+/** How long a turn's result waits for its steer replies before reporting. */
+const STEER_REPLY_WAIT_MS = 5_000;
+/** Sent to the thread of a steer whose reply never came, instead of running it again. */
+const UNCONFIRMED_STEER_NOTICE =
+  "This message came in while I was finishing another reply, and I couldn't confirm I got it. Please send it again.";
+
+/**
+ * A follow-up steered into the running turn. `accepted` is unset until the
+ * server replies or the turn's result stops waiting for that reply.
+ */
+interface Steer {
+  reply: Promise<void>;
+  accepted?: boolean;
+}
 
 export interface CodexRuntimeDeps {
   writeCodexConfigToml: typeof writeCodexConfigToml;
@@ -42,6 +62,8 @@ export interface CodexRuntimeDeps {
   steerCodexTurn: typeof steerCodexTurn;
   interruptCodexTurn: typeof interruptCodexTurn;
   killCodexAppServer: typeof killCodexAppServer;
+  /** Override for STEER_REPLY_WAIT_MS (tests). */
+  steerReplyWaitMs?: number;
 }
 
 /**
@@ -91,6 +113,8 @@ export class CodexProvider implements AgentProvider {
   private readonly tone: ReturnType<typeof codexTone.toSettings>;
   private readonly runtime: CodexRuntimeDeps;
   private memorySessionHook?: CodexMemorySessionHook;
+  private pluginHookArgs: string[] = [];
+  private mcpToolName?: ReturnType<typeof codexMcpToolNames>;
 
   /**
    * `configuration` is present on a contract core: core has already run the
@@ -121,6 +145,17 @@ export class CodexProvider implements AgentProvider {
     this.memorySessionHook = hook;
   }
 
+  registerPluginHooks(hooks: PluginHooks): void {
+    const events = (['PreToolUse', 'PostToolUse'] as const).filter((event) => hooks.forEvent(event).length > 0);
+    if (events.length > 0) {
+      serveToolHooks(hooks, TOOL_HOOKS_SOCKET, async ({ fields }) => {
+        const name = await this.mcpToolName?.(String(fields.tool_name));
+        return name === undefined ? fields : withMcpProfile(fields, name);
+      });
+    }
+    this.pluginHookArgs = codexPluginHookArgs(events);
+  }
+
   isSessionInvalid(err: unknown): boolean {
     const msg = err instanceof Error ? err.message : String(err);
     return STALE_THREAD_RE.test(msg);
@@ -137,6 +172,16 @@ export class CodexProvider implements AgentProvider {
     let activeThreadId: string | null = null;
     let activeTurnId: string | null = null;
     let wakeActiveTurn: (() => void) | null = null;
+    // Follow-ups steered into the running turn are answered by its one result,
+    // which reports them as `answeredInputs` so the poll loop's turn queue
+    // stays in step. `accepted` is set once the server replies to the steer.
+    let steers: Steer[] = [];
+    let steerInFlight = false;
+    // Set when a steer failed without a server rejection: nothing more is
+    // steered into this turn, so its failure stays next in the turn queue.
+    let steerBlocked = false;
+    let onAbort: () => void = () => {};
+    const abortedP = new Promise<void>((resolve) => (onAbort = resolve));
 
     const wake = (): void => {
       waiting?.();
@@ -144,11 +189,38 @@ export class CodexProvider implements AgentProvider {
     };
 
     const pushOrSteer = (message: string): void => {
-      if (activeServer && activeThreadId && activeTurnId) {
-        void this.runtime.steerCodexTurn(activeServer, activeThreadId, activeTurnId, message).catch(() => {
-          pending.push(message);
-          wake();
-        });
+      // Inputs stay in push order: steer only with nothing queued and no
+      // steer awaiting its reply. A rejected steer runs as its own turn ahead
+      // of everything queued meanwhile, all of which arrived after it.
+      if (activeServer && activeThreadId && activeTurnId && pending.length === 0 && !steerInFlight && !steerBlocked) {
+        steerInFlight = true;
+        const steer: Steer = { reply: Promise.resolve() };
+        // A reply after the result stopped waiting changes nothing: that
+        // steer has already failed on its own route.
+        steer.reply = this.runtime
+          .steerCodexTurn(activeServer, activeThreadId, activeTurnId, message)
+          .then(
+            () => {
+              steer.accepted ??= true;
+            },
+            (err: unknown) => {
+              if (steer.accepted !== undefined) return;
+              // Only a server rejection is known not to have reached the turn.
+              // A timeout or a failed write stays unconfirmed and fails at the
+              // turn's result: running it again could repeat what it asked for.
+              if (!(err instanceof CodexSteerRejectedError)) {
+                steerBlocked = true;
+                return;
+              }
+              steer.accepted = false;
+              pending.unshift(message);
+              wake();
+            },
+          )
+          .finally(() => {
+            steerInFlight = false;
+          });
+        steers.push(steer);
         return;
       }
       pending.push(message);
@@ -156,9 +228,9 @@ export class CodexProvider implements AgentProvider {
     };
 
     // An image note belongs to the turn that made the image, which the event
-    // names (a sub-agent's turn/started can move activeTurnId); a sub-agent's
-    // image is noted in its own turn, so only a sub-agent that can send_file
-    // delivers it. Never queued as a new turn: the runner never asked for one.
+    // names; a sub-agent's image is noted in its own turn, so only a sub-agent
+    // that can send_file delivers it. Never queued as a new turn: the runner
+    // never asked for one.
     const steerImageNote = (savedPath: string, threadId: string, turnId: string): void => {
       if (!activeServer) {
         console.error(`[codex] image note dropped, query ended: ${savedPath}`);
@@ -183,7 +255,7 @@ export class CodexProvider implements AgentProvider {
       if (!codexRuntimeOwnership.contractOwnsRuntimeFiles) {
         self.runtime.writeCodexConfigToml(self.mcpServers, memorySessionHook, self.inference);
       }
-      const server = self.runtime.spawnCodexAppServer();
+      const server = self.runtime.spawnCodexAppServer(self.pluginHookArgs);
       activeServer = server;
       self.runtime.attachCodexAutoApproval(server);
 
@@ -199,6 +271,7 @@ export class CodexProvider implements AgentProvider {
           baseInstructions: input.systemContext?.instructions,
         });
         activeThreadId = threadId;
+        self.mcpToolName = codexMcpToolNames(server, threadId, Object.keys(self.mcpServers));
 
         while (!aborted) {
           while (pending.length === 0 && !ended && !aborted) {
@@ -210,7 +283,9 @@ export class CodexProvider implements AgentProvider {
           if (pending.length === 0 && ended) return;
 
           const text = pending.shift()!;
-          yield* runOneTurn(
+          const turnSteers: Steer[] = (steers = []);
+          steerBlocked = false;
+          const turnEvents = runOneTurn(
             server,
             threadId,
             text,
@@ -234,6 +309,32 @@ export class CodexProvider implements AgentProvider {
             self.runtime.startCodexTurn,
             steerImageNote,
           );
+          for await (const event of turnEvents) {
+            if (event.type === 'result' && turnSteers.length > 0) {
+              let timer: ReturnType<typeof setTimeout> | undefined;
+              const waited = new Promise<void>((resolve) => {
+                timer = setTimeout(resolve, self.runtime.steerReplyWaitMs ?? STEER_REPLY_WAIT_MS);
+              });
+              await Promise.race([Promise.all(turnSteers.map((steer) => steer.reply)), abortedP, waited]);
+              clearTimeout(timer);
+              if (aborted) return;
+              // A steer with no reply yet (at most one: one is in flight at a
+              // time) may or may not have reached this turn, and running it
+              // again could repeat what it asked for. It fails instead: an
+              // error result of its own, which the poll loop sends to its thread.
+              const unconfirmed = turnSteers.filter((steer) => steer.accepted === undefined);
+              for (const steer of unconfirmed) steer.accepted = false;
+              const folded = turnSteers.filter((steer) => steer.accepted).length;
+              // Assigned, not typed: a core without the field compiles and ignores it.
+              if (folded > 0) Object.assign(event, { answeredInputs: 1 + folded });
+              yield event;
+              for (let i = 0; i < unconfirmed.length; i++) {
+                yield { type: 'result', text: null, isError: true, error: UNCONFIRMED_STEER_NOTICE };
+              }
+              continue;
+            }
+            yield event;
+          }
         }
       } finally {
         activeTurnId = null;
@@ -252,6 +353,7 @@ export class CodexProvider implements AgentProvider {
       },
       abort: () => {
         aborted = true;
+        onAbort();
         if (activeServer && activeThreadId && activeTurnId) {
           void this.runtime.interruptCodexTurn(activeServer, activeThreadId, activeTurnId).catch(() => {});
         }
@@ -280,9 +382,24 @@ async function* runOneTurn(
   onImageSaved: (savedPath: string, threadId: string, turnId: string) => void,
 ): AsyncGenerator<ProviderEvent> {
   const state: { error: Error | null } = { error: null };
-  let resultText = '';
+  let answerText: string | null = null;
   let turnDone = false;
   let turnId: string | null = null;
+
+  // Codex's turn summary keeps the last completed final or unphased message.
+  // Deltas may be unfinished, and a later progress update can follow the answer.
+  const rememberAnswer = (item: unknown): void => {
+    if (!item || typeof item !== 'object') return;
+    const { type, phase, text } = item as { type?: unknown; phase?: unknown; text?: unknown };
+    if (
+      type === 'agentMessage' &&
+      (phase == null || phase === 'final_answer') &&
+      typeof text === 'string' &&
+      text.trim()
+    ) {
+      answerText = text;
+    }
+  };
 
   // A finished turn can no longer absorb steered input: codex's turn/steer
   // against a completed turn resolves as a no-op, so a follow-up routed there
@@ -307,6 +424,24 @@ async function* runOneTurn(
     const params = n.params ?? {};
     buffer.push({ type: 'activity' });
 
+    // Before the thread guard: a sub-agent's image is noted in the sub-agent's
+    // own turn, which the event names; it never touches this turn.
+    if (method === 'item/completed') {
+      const item = params.item as { type?: string; savedPath?: string } | undefined;
+      const { threadId: itemThread, turnId: itemTurn } = params as { threadId?: string; turnId?: string };
+      if (item?.type === 'imageGeneration' && item.savedPath && itemThread && itemTurn) {
+        onImageSaved(item.savedPath, itemThread, itemTurn);
+      }
+    }
+
+    // Codex also streams every sub-agent thread it spawns on this connection.
+    // Their work still counts as activity for the host's liveness check, but
+    // only this thread's events may retarget, fill or end it.
+    if (typeof params.threadId === 'string' && params.threadId !== threadId) {
+      kick();
+      return;
+    }
+
     switch (method) {
       case 'thread/started': {
         const thread = params.thread as { id?: string } | undefined;
@@ -324,20 +459,9 @@ async function* runOneTurn(
         }
         break;
       }
-      case 'item/agentMessage/delta': {
-        const delta = params.delta as string | undefined;
-        if (delta) resultText += delta;
+      case 'item/completed':
+        rememberAnswer(params.item);
         break;
-      }
-      case 'item/completed': {
-        const item = params.item as { type?: string; text?: string; savedPath?: string } | undefined;
-        if (item?.type === 'agentMessage' && item.text) resultText = item.text;
-        const { threadId: itemThread, turnId: itemTurn } = params as { threadId?: string; turnId?: string };
-        if (item?.type === 'imageGeneration' && item.savedPath && itemThread && itemTurn) {
-          onImageSaved(item.savedPath, itemThread, itemTurn);
-        }
-        break;
-      }
       case 'thread/status/changed': {
         const status = params.status as string | undefined;
         if (status) buffer.push({ type: 'progress', message: `status: ${status}` });
@@ -346,22 +470,33 @@ async function* runOneTurn(
       case 'error': {
         const err = params.error as { message?: string; additionalDetails?: string | null } | undefined;
         const msg = [err?.message, err?.additionalDetails].filter(Boolean).join(': ') || 'Codex turn failed';
+        // willRetry: Codex retries a transient stream error itself and the
+        // turn goes on, so it must not end the turn.
+        if (params.willRetry === true) {
+          buffer.push({ type: 'progress', message: `Codex retrying: ${msg}` });
+          break;
+        }
         state.error = new Error(msg);
         finishTurn();
         break;
       }
       case 'turn/completed': {
         const turn = params.turn as
-          | { error?: { message?: string; additionalDetails?: string | null } | null; items?: unknown[] }
+          | {
+              status?: unknown;
+              error?: { message?: string; additionalDetails?: string | null } | null;
+              items?: unknown[];
+            }
           | undefined;
-        const agentMessage = turn?.items
-          ?.filter((item): item is { type: string; text?: string } => typeof item === 'object' && item !== null)
-          .find((item) => item.type === 'agentMessage' && item.text);
-        if (agentMessage?.text) resultText = agentMessage.text;
         if (turn?.error) {
           const msg =
             [turn.error.message, turn.error.additionalDetails].filter(Boolean).join(': ') || 'Codex turn failed';
           state.error = new Error(msg);
+        } else if (turn?.status !== 'completed') {
+          state.error = new Error(turn?.status === 'interrupted' ? 'Codex turn interrupted' : 'Codex turn failed');
+        } else {
+          // The terminal notification can omit items already seen on the stream.
+          for (const item of turn.items ?? []) rememberAnswer(item);
         }
         finishTurn();
         break;
@@ -432,7 +567,7 @@ async function* runOneTurn(
       throw state.error;
     }
 
-    yield { type: 'result', text: resultText || null };
+    yield { type: 'result', text: answerText };
   } finally {
     clearTimeout(timer);
     clearActiveTurn();

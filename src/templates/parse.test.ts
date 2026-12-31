@@ -4,9 +4,14 @@ import path from 'path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import { NANOCLAW_EXTENSION_NS } from './extension.js';
-import { MCP_SCHEMA_URL, PLUGIN_SCHEMA_URL } from './manifest.js';
 import { parseTemplate } from './parse.js';
 import { readPluginSkills } from './skills.js';
+
+// The published identifiers, spelled out so a wrongly built one fails here.
+const PLUGIN_SCHEMA_URL = 'https://agent-plugins.org/schemas/1.0.0/plugin.schema.json';
+const MCP_SCHEMA_URL = 'https://agent-plugins.org/schemas/1.0.0/mcp.schema.json';
+const PLUGIN_SCHEMA_URL_1_1 = 'https://agent-plugins.org/schemas/1.1.0/plugin.schema.json';
+const MCP_SCHEMA_URL_1_1 = 'https://agent-plugins.org/schemas/1.1.0/mcp.schema.json';
 
 let dir: string;
 
@@ -151,6 +156,146 @@ describe('parseTemplate', () => {
     it('rejects invalid JSON in plugin.json', () => {
       write('plugin.json', '{nope');
       expect(() => parseTemplate(dir)).toThrow(/not valid JSON/);
+    });
+  });
+
+  describe('Agent Plugins 1.1.0', () => {
+    const writeManifest11 = (overrides: Record<string, unknown> = {}): void =>
+      writeManifest({ $schema: PLUGIN_SCHEMA_URL_1_1, ...overrides });
+    const writeMcp11 = (servers: Record<string, unknown>): void =>
+      write('mcp.json', JSON.stringify({ $schema: MCP_SCHEMA_URL_1_1, mcpServers: servers }));
+
+    it('loads a 1.1.0 plugin with its new metadata and per-server extensions', () => {
+      writeManifest11({
+        displayName: 'Sales Rep',
+        privacyPolicyUrl: 'https://example.com/privacy',
+        termsOfServiceUrl: 'https://example.com/terms',
+        extensions: { [NANOCLAW_EXTENSION_NS]: { agentName: 'SDR Agent' }, 'com.example.client': { any: 1 } },
+      });
+      writeSkill('greet');
+      writeMcp11({
+        local: { type: 'stdio', command: 'server', extensions: { 'com.example.client': { priority: 1 } } },
+        api: { type: 'streamable-http', url: 'https://mcp.example.com/mcp' },
+      });
+
+      const tpl = parseTemplate(dir);
+
+      expect(tpl.agentName).toBe('SDR Agent');
+      expect(tpl.skills.map((s) => s.name)).toEqual(['greet']);
+      expect(tpl.mcpServers).toEqual({
+        local: { command: 'server', args: [], env: {} },
+        api: { type: 'http', url: 'https://mcp.example.com/mcp' },
+      });
+      expect(tpl.report).toEqual([]);
+    });
+
+    it.each([
+      ['non-string displayName', { displayName: 7 }, /displayName must be a string/],
+      ['non-object extensions', { extensions: 'nope' }, /extensions must be an object/],
+      ['non-object extension namespace', { extensions: { 'com.example.client': 'nope' } }, /extensions must be/],
+    ])('rejects the plugin on %s', (_case, overrides, message) => {
+      writeManifest11(overrides);
+      expect(() => parseTemplate(dir)).toThrow(message);
+    });
+
+    it.each([
+      ['1.1.0 plugin, 1.0.0 mcp.json', PLUGIN_SCHEMA_URL_1_1, MCP_SCHEMA_URL],
+      ['1.0.0 plugin, 1.1.0 mcp.json', PLUGIN_SCHEMA_URL, MCP_SCHEMA_URL_1_1],
+    ])('skips only the MCP component when the versions differ: %s', (_case, pluginSchema, mcpSchema) => {
+      writeManifest({ $schema: pluginSchema });
+      writeSkill('good');
+      write(
+        'mcp.json',
+        JSON.stringify({ $schema: mcpSchema, mcpServers: { s: { type: 'stdio', command: 'server' } } }),
+      );
+
+      const tpl = parseTemplate(dir);
+
+      expect(tpl.mcpServers).toEqual({});
+      expect(tpl.skills).toHaveLength(1);
+      expect(tpl.report.join('\n')).toMatch(/to match plugin\.json; MCP component skipped/);
+    });
+
+    it('skips a server with malformed extensions and keeps the rest', () => {
+      writeManifest11();
+      writeMcp11({
+        bad: { type: 'stdio', command: 'server', extensions: { 'com.example.client': true } },
+        good: { type: 'stdio', command: 'server' },
+      });
+
+      const tpl = parseTemplate(dir);
+
+      expect(Object.keys(tpl.mcpServers)).toEqual(['good']);
+      expect(tpl.report.join('\n')).toMatch(/server "bad" skipped: extensions must be/);
+    });
+
+    const writeHooks = (hooks: unknown) =>
+      write(
+        'hooks.json',
+        JSON.stringify({ $schema: 'https://agent-plugins.org/schemas/1.1.0/hooks.schema.json', hooks }),
+      );
+
+    it('lists the hooks of a plugin, and reports only what is wrong with them', () => {
+      writeManifest11();
+      writeSkill('good');
+      writeHooks({
+        Stop: [{ command: './hooks/check' }, { command: 'npm test' }],
+        PreToolUse: [
+          {
+            command: 'node',
+            args: ['${PLUGIN_ROOT}/hooks/guard.mjs', '${PLUGIN_ROOT}/plugin.json', './any', '\n\u001b[2J\u202e'],
+          },
+        ],
+      });
+
+      const tpl = parseTemplate(dir);
+
+      expect(tpl.skills).toHaveLength(1);
+      expect(tpl.hooks).toEqual([
+        'PreToolUse: node "${PLUGIN_ROOT}/hooks/guard.mjs" "${PLUGIN_ROOT}/plugin.json" ./any "\\n\\u001b[2J\\u202e"',
+        'Stop: ./hooks/check',
+      ]);
+      expect(tpl.report).toEqual([
+        'hooks.json: Stop hook 2 skipped: command must be a single token (no shell strings)',
+        'hooks.json: Stop hook needs "hooks/check", which is not in the plugin',
+        'hooks.json: PreToolUse hook needs "hooks/guard.mjs", which is not in the plugin',
+      ]);
+    });
+
+    it('says a file outside the plugin is not in it, whether or not it exists', () => {
+      writeManifest11();
+      const outside = `../${path.basename(dir)}-outside`;
+      fs.writeFileSync(path.join(dir, outside), '');
+      try {
+        writeHooks({ Stop: [{ command: 'node', args: [`\${PLUGIN_ROOT}/${outside}`] }] });
+        expect(parseTemplate(dir).report).toEqual([
+          `hooks.json: Stop hook needs "${outside}", which is not in the plugin`,
+        ]);
+      } finally {
+        fs.rmSync(path.join(dir, outside));
+      }
+    });
+
+    it('keeps the rest of a plugin whose hooks.json can not be read', () => {
+      writeManifest11();
+      writeSkill('good');
+      fs.mkdirSync(path.join(dir, 'hooks.json'));
+      const tpl = parseTemplate(dir);
+      expect(tpl.skills).toHaveLength(1);
+      expect(tpl.report).toEqual([expect.stringMatching(/^hooks\.json: cannot be read .*no hooks will run$/)]);
+    });
+
+    it('keeps the 1.1.0 additions out of 1.0.0', () => {
+      writeManifest({ displayName: 'Sales Rep' });
+      writeMcp({ s: { type: 'stdio', command: 'server', extensions: {} } });
+
+      const tpl = parseTemplate(dir);
+
+      expect(tpl.mcpServers).toEqual({});
+      expect(tpl.report).toEqual([
+        'plugin.json: unknown field "displayName" ignored',
+        'mcp.json: server "s" skipped: unknown field "extensions"',
+      ]);
     });
   });
 

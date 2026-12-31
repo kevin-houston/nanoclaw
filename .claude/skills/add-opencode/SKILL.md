@@ -54,13 +54,14 @@ OpenCode's native permissions.
 Automatic help before payload
 installation is optional and is not part of the runtime contract.
 
-Install and refresh require host contract version 1 and credential-connection
-seam version 1 or later. The compatibility predicate
-below guards every subsequent step, so an unsupported core receives no partial
+Install and refresh require host contract version 1, credential-connection
+seam version 1 or later, a runtime contract with `memoryBudgetChars`, and the
+runner's connection for plugin tool hooks (`plugin-hooks/tool-hooks.ts`). The
+compatibility predicate below guards every subsequent step, so an unsupported core receives no partial
 payload or dependency changes. Update core first if it reports a missing prerequisite.
 
 ```nc:run effect:refresh capture:opencode_core_ready validate:^yes$
-node -e "const fs=require('fs'); const p='src/provider-contracts/registry.ts', g='setup/gateways/credential-store.ts'; if(fs.existsSync(p) && /PROVIDER_HOST_CONTRACT_SEAM_VERSION = 1/.test(fs.readFileSync(p,'utf8')) && fs.existsSync(g) && /PROVIDER_CREDENTIAL_CONNECTION_SEAM_VERSION = [1-9]/.test(fs.readFileSync(g,'utf8'))) console.log('yes'); else console.log('no')"
+node -e "const fs=require('fs'); const p='src/provider-contracts/registry.ts', g='setup/gateways/credential-store.ts', r='container/agent-runner/src/provider-contracts/registry.ts', t='container/agent-runner/src/plugin-hooks/tool-hooks.ts'; if(fs.existsSync(p) && /PROVIDER_HOST_CONTRACT_SEAM_VERSION = 1/.test(fs.readFileSync(p,'utf8')) && fs.existsSync(g) && /PROVIDER_CREDENTIAL_CONNECTION_SEAM_VERSION = [1-9]/.test(fs.readFileSync(g,'utf8')) && fs.existsSync(r) && /memoryBudgetChars/.test(fs.readFileSync(r,'utf8')) && fs.existsSync(t)) console.log('yes'); else console.log('no')"
 ```
 
 Copy only the files listed below from this skill's `payload/` to the matching
@@ -89,6 +90,8 @@ payload/container/agent-runner/src/providers/mcp-to-opencode.test.ts -> containe
 payload/container/agent-runner/src/providers/mcp-to-opencode.ts -> container/agent-runner/src/providers/mcp-to-opencode.ts
 payload/container/agent-runner/src/providers/opencode-config.ts -> container/agent-runner/src/providers/opencode-config.ts
 payload/container/agent-runner/src/providers/opencode-memory.ts -> container/agent-runner/src/providers/opencode-memory.ts
+payload/container/agent-runner/src/providers/opencode-plugin-hooks.test.ts -> container/agent-runner/src/providers/opencode-plugin-hooks.test.ts
+payload/container/agent-runner/src/providers/opencode-plugin-hooks.ts -> container/agent-runner/src/providers/opencode-plugin-hooks.ts
 payload/container/agent-runner/src/providers/opencode-registration.test.ts -> container/agent-runner/src/providers/opencode-registration.test.ts
 payload/container/agent-runner/src/providers/opencode-turn.ts -> container/agent-runner/src/providers/opencode-turn.ts
 payload/container/agent-runner/src/providers/opencode.config.test.ts -> container/agent-runner/src/providers/opencode.config.test.ts
@@ -98,6 +101,7 @@ payload/container/agent-runner/src/providers/opencode.factory.test.ts -> contain
 payload/container/agent-runner/src/providers/opencode.memory.test.ts -> container/agent-runner/src/providers/opencode.memory.test.ts
 payload/container/agent-runner/src/providers/opencode.native.test.ts -> container/agent-runner/src/providers/opencode.native.test.ts
 payload/container/agent-runner/src/providers/opencode.question.test.ts -> container/agent-runner/src/providers/opencode.question.test.ts
+payload/container/agent-runner/src/providers/opencode.spawn-output.test.ts -> container/agent-runner/src/providers/opencode.spawn-output.test.ts
 payload/container/agent-runner/src/providers/opencode.shared-runtime.test.ts -> container/agent-runner/src/providers/opencode.shared-runtime.test.ts
 payload/container/agent-runner/src/providers/opencode.sse-cleanup.test.ts -> container/agent-runner/src/providers/opencode.sse-cleanup.test.ts
 payload/container/agent-runner/src/providers/opencode.ts -> container/agent-runner/src/providers/opencode.ts
@@ -147,16 +151,16 @@ import './opencode.js';
 ```
 
 Install the SDK in the runner's Bun package and add the matching CLI manifest
-entry with trusted postinstall enabled. Both pins must remain exactly 1.18.25. When refreshing an existing install,
+entry with trusted postinstall enabled. Both pins must remain exactly 1.19.6. When refreshing an existing install,
 replace both old pin entries; presence alone does not establish compatibility.
 This updates the runner package and lockfile; there is no host SDK dependency.
 
 ```nc:dep manager:bun cwd:container/agent-runner when:opencode_core_ready=yes
-@opencode-ai/sdk@1.18.25
+@opencode-ai/sdk@1.19.6
 ```
 
 ```nc:json-merge into:container/cli-tools.json key:name when:opencode_core_ready=yes
-{"name":"opencode-ai","version":"1.18.25","onlyBuilt":true}
+{"name":"opencode-ai","version":"1.19.6","onlyBuilt":true}
 ```
 
 Run the host build, runner typecheck, host/auth tests, and all provider tests.
@@ -326,10 +330,11 @@ Put comments on separate lines. These settings affect only OpenCode containers.
 
 Custom model limits and modalities apply only to the main model. NanoClaw supplies
 MCP configuration and container policy. See [ARCHITECTURE.md](ARCHITECTURE.md) for
-turn completion, memory snapshots, offline startup, cancellation, and MCP timeouts.
+turn completion, memory snapshots, offline startup, plugin tool hooks, cancellation,
+and MCP timeouts.
 
 For reproducible native integration coverage, download the official OpenCode
-1.18.25 binary and run from `container/agent-runner`:
+1.19.6 binary and run from `container/agent-runner`:
 
 ```bash
 OPENCODE_TEST_BINARY=/absolute/path/opencode bun test --isolate src/providers/opencode.native.test.ts

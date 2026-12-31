@@ -21,7 +21,7 @@ FROM python:3.13-slim-bookworm AS python313
 
 # Stage 2: main agent container.
 # Pinned by digest so a rebuild cannot reuse a cached older base; bump tag and digest together.
-FROM node:22.23.5-slim@sha256:e9f565d32859f0cbfb52125eafe8be39390f24dac302dc3cdf566e8ba3ab21ee
+FROM node:22.24.0-slim@sha256:c88745c2d38bc82ba20d2bdfdb18423b1d2b8968dbcfc6dbae140044ed14b31e
 
 # Copy Python 3.13 binary, stdlib, and shared library from the python:3.13-slim-bookworm stage.
 COPY --from=python313 /usr/local/bin/python3.13 /usr/local/bin/python3.13
