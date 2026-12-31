@@ -181,9 +181,7 @@ describe('materializeTemplateSkills', () => {
       materializeTemplateSkills('g10', path.join(groupB, '.agents', 'skills'));
 
       expect(tree(groupB)).toEqual(tree(groupA));
-      // Mode follows the process umask (0022 → 644, 0002 → 664).
-      const fileMode = (0o666 & ~process.umask()).toString(8);
-      expect(tree(groupB)).toContain(`file .agents/skills/widget/SKILL.md:body:${fileMode}`);
+      expect(tree(groupB)).toContain('file .agents/skills/widget/SKILL.md:body:644');
       expect(fs.lstatSync(path.join(groupB, '.agents', 'skills', 'widget')).isSymbolicLink()).toBe(false);
       expect(warn).not.toHaveBeenCalled();
     });
